@@ -145,13 +145,15 @@ def to_float(val: Any) -> float:
 
 
 def to_date_str(val: Any) -> str:
-    """Normalize date/datetime values into YYYY-MM-DD strings when possible."""
+    """Normalize date/datetime values (and Excel date serials) into YYYY-MM-DD strings."""
     if val is None:
         return ""
     if isinstance(val, dt.datetime):
         return val.strftime("%Y-%m-%d")
     if isinstance(val, dt.date):
         return val.strftime("%Y-%m-%d")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and 20000 <= float(val) <= 80000:
+        return (dt.datetime(1899, 12, 30) + dt.timedelta(days=float(val))).strftime("%Y-%m-%d")
     s = clean_str(val)
     if not s:
         return ""
@@ -207,8 +209,41 @@ def read_xlsx_all_sheets(path: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
         wb.close()
 
 
-def read_xlsb_sheets(paths: list[pathlib.Path]) -> dict[pathlib.Path, list[dict[str, Any]]]:
-    """Read the first sheet of each .xlsb file via Windows Excel COM (thread-safe)."""
+def _read_xlsb_pyxlsb(path: pathlib.Path) -> list[dict[str, Any]]:
+    """Read the first sheet of an .xlsb file in pure Python via pyxlsb (Linux/Render safe)."""
+    import pyxlsb  # type: ignore
+
+    with pyxlsb.open_workbook(str(path)) as wb:
+        if not wb.sheets:
+            return []
+        with wb.get_sheet(1) as sheet:
+            grid = [[cell.v for cell in row] for row in sheet.rows(sparse=False)]
+            return _rows_from_grid(grid)
+
+
+def _read_xls_xlrd(path: pathlib.Path) -> list[dict[str, Any]]:
+    """Read the first sheet of a legacy .xls file in pure Python via xlrd (Linux/Render safe)."""
+    import xlrd  # type: ignore
+
+    wb = xlrd.open_workbook(str(path))
+    if wb.nsheets < 1:
+        return []
+    ws = wb.sheet_by_index(0)
+    grid: list[list[Any]] = []
+    for r in range(ws.nrows):
+        row_vals: list[Any] = []
+        for c in range(ws.ncols):
+            cell = ws.cell(r, c)
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                row_vals.append(xlrd.xldate_as_datetime(cell.value, wb.datemode))
+            else:
+                row_vals.append(cell.value)
+        grid.append(row_vals)
+    return _rows_from_grid(grid)
+
+
+def _read_excel_com_sheets(paths: list[pathlib.Path]) -> dict[pathlib.Path, list[dict[str, Any]]]:
+    """Read the first sheet of each workbook via Windows Excel COM (fallback only)."""
     if not paths:
         return {}
     try:
@@ -216,7 +251,7 @@ def read_xlsb_sheets(paths: list[pathlib.Path]) -> dict[pathlib.Path, list[dict[
         import win32com.client  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
-            "Reading .xlsb files requires `pywin32` (win32com.client) with Excel installed."
+            "Could not read .xlsb/.xls workbook without Excel COM; install `pyxlsb` and `xlrd`."
         ) from exc
 
     pythoncom.CoInitialize()
@@ -242,8 +277,29 @@ def read_xlsb_sheets(paths: list[pathlib.Path]) -> dict[pathlib.Path, list[dict[
     return results
 
 
+def read_xlsb_sheets(paths: list[pathlib.Path]) -> dict[pathlib.Path, list[dict[str, Any]]]:
+    """Read the first sheet of each .xlsb/.xls file cross-platform (pyxlsb/xlrd, COM fallback)."""
+    if not paths:
+        return {}
+    results: dict[pathlib.Path, list[dict[str, Any]]] = {}
+    com_fallback: list[pathlib.Path] = []
+    for path in paths:
+        ext = path.suffix.lower()
+        try:
+            if ext == ".xls":
+                results[path] = _read_xls_xlrd(path)
+            else:
+                results[path] = _read_xlsb_pyxlsb(path)
+        except Exception:
+            com_fallback.append(path)
+
+    if com_fallback:
+        results.update(_read_excel_com_sheets(com_fallback))
+    return results
+
+
 def read_tabular_file(path: pathlib.Path) -> list[dict[str, Any]]:
-    """Read .csv, .xlsx/.xlsm, or .xls/.xlsb generically."""
+    """Read .csv, .xlsx/.xlsm, or .xls/.xlsb generically across Windows and Linux."""
     ext = path.suffix.lower()
     if ext == ".csv":
         return [{norm_header(k): v for k, v in r.items()} for r in read_csv_dicts(path)]
